@@ -49,4 +49,57 @@ def call_gemini(message_text: str, system_instruction: str) -> dict:
       usage_metadata (prompt_token_count, candidates_token_count, total_token_count);
     - duration: the seconds the call took, including any retries.
     """
-    raise NotImplementedError("Module 1: fill in call_gemini()")
+    # Step 1: Record start time for total duration measurement (including retry waits)
+    start_time = time.time()
+    
+    # Step 1: Define inner function with retry decorator
+    # The retry decorator automatically handles: attempt up to 3 times, wait exponentially between attempts
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=1, max=4))
+    def _call_with_retry():
+        # Step 2: Create Gemini client with API key from environment
+        client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+        
+        # Step 2: Build configuration with system instruction
+        config = types.GenerateContentConfig(system_instruction=system_instruction)
+        
+        # Step 2: Call Gemini API with model name, message text, and config
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=message_text,
+            config=config
+        )
+        
+        return response
+    
+    try:
+        # Step 3: Call the inner function (tenacity will retry on any exception)
+        response = _call_with_retry()
+        
+        # Step 3: Extract reply text (use getattr to safely handle missing text attribute)
+        reply = getattr(response, 'text', '')
+        
+        # Step 3: Extract token counts from usage_metadata and map to required field names
+        usage = response.usage_metadata
+        usage_metadata = {
+            "input_tokens": usage.prompt_token_count,
+            "output_tokens": usage.candidates_token_count,
+            "total_tokens": usage.total_token_count
+        }
+        
+    except Exception as e:
+        # Step 4: After 3 failed attempts, tenacity raises the last exception
+        # Convert it to GeminiAPIError with a short message
+        raise GeminiAPIError("Failed after 3 attempts")
+    
+    # Step 5: Calculate total duration (wall-clock time including all retry waits)
+    duration = time.time() - start_time
+    
+    # Step 5: Return dict with reply, usage metadata, and duration
+    return {
+        "reply": reply,
+        "usage_metadata": usage_metadata,
+        "duration": duration
+    }
+    
+    # Step 6: Security verified - API key is read directly from env and passed to Client(),
+    # never logged, printed, or stored in any intermediate variable that gets exposed
