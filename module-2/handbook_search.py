@@ -67,12 +67,13 @@ def search(question: str) -> List[dict]:
     with rule_id, title, text and source (from the passage's metadata), and score: how close it is,
     from 0 to 1, which is 1 minus the cosine distance Chroma returns.
     """
+    # Open the Chroma collection first: if the index is missing, this raises the clear
+    # "run build_index.py" error before we spend a Gemini call on embedding.
+    collection = open_collection()
+
     # Embed the question
     query_vector = embed_question(question)
-    
-    # Open the Chroma collection
-    collection = open_collection()
-    
+
     # Query for the TOP_K closest passages
     results = collection.query(
         query_embeddings=[query_vector],
@@ -89,7 +90,7 @@ def search(question: str) -> List[dict]:
     
     for rule_id, metadata, distance in zip(ids, metadatas, distances):
         # Calculate score: 1 - distance, clamped to [0, 1]
-        score = max(0.0, 1.0 - distance)
+        score = max(0.0, min(1.0, 1.0 - distance))
         
         passages.append({
             "rule_id": metadata["rule_id"],
