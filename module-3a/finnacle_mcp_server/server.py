@@ -5,13 +5,15 @@ the tool's name, its description (the docstring) and its inputs (the parameters)
 so write the description for the model: what the tool returns, and in what format.
 """
 
+import csv
 import json
 import logging
+from pathlib import Path
 from typing import Annotated
 
 from dotenv import load_dotenv
 from mcp.server.fastmcp import Context, FastMCP
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 import handbook_search
 
@@ -52,3 +54,51 @@ def search_handbook(
 
 
 # Module 3a: add the get_my_expense_claims tool below this line.
+
+CLAIMS_FILE = Path(__file__).resolve().parent.parent / "data" / "expense_claims.csv"
+
+
+class GetMyExpenseClaimsInput(BaseModel):
+    """The checked input of get_my_expense_claims: no fields at all.
+
+    extra="forbid" rejects any argument, so the model has no way to name an employee.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+
+def _read_claims_of(asker_id: str) -> list[dict]:
+    """The asker's claims from the CSV, newest expense date first. Read on every call, so it is always current."""
+    with CLAIMS_FILE.open(newline="", encoding="utf-8") as f:
+        rows = [row for row in csv.DictReader(f) if row["employee_id"] == asker_id]
+    for row in rows:
+        row["amount"] = int(row["amount"])
+    # YYYY-MM-DD strings sort in date order, so a plain string sort is enough.
+    rows.sort(key=lambda row: row["expense_date"], reverse=True)
+    return rows
+
+
+@mcp.tool()
+def get_my_expense_claims(ctx: Context) -> str:
+    """List the expense claims of the employee who is asking, newest first.
+
+    Input: none. The tool takes no arguments; the desk tells it who is asking, so it can only ever
+    return that employee's own claims. Use it for questions such as "What is the status of my last claim?".
+    Returns: a JSON list of claims, newest expense date first (the first one is the employee's last claim),
+    or an empty list if they have none. Each claim has:
+    - claim_id: the claim's ID, for example EXP-0031
+    - employee_id: the employee's ID, for example E012
+    - expense_date: the date the expense happened, YYYY-MM-DD
+    - vendor: where the money was spent, for example Cafe Aroma
+    - category: meal, local_conveyance, client_entertainment, and so on
+    - amount: the amount claimed, a whole number of Indian rupees (no currency sign)
+    - status: approved, pending or rejected
+    - decided_by: who decided it, for example AUTO-001; empty ("") while the claim is pending
+    - submitted_on: the date the claim was submitted, YYYY-MM-DD
+    """
+    GetMyExpenseClaimsInput()  # the (empty) input, checked
+    asker_id = asker_id_from(ctx)
+    if not asker_id:
+        raise ValueError("No asker_id in request metadata: the desk must say who is asking.")
+    claims = _read_claims_of(asker_id)
+    logger.info("get_my_expense_claims called by %s: %d claims", asker_id, len(claims))
+    return json.dumps(claims, ensure_ascii=False)
