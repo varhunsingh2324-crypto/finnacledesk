@@ -4,12 +4,80 @@ Use the helpers in model_tools.py: list_tools(), call_model(), call_tool(), tool
 ai_step() and tool_step().
 """
 
+import time
+from typing import Any, TypedDict
+
 from google.genai import types
+from langgraph.graph import END, START, StateGraph
 from mcp import ClientSession
 
-import model_tools  # noqa: F401
+import model_tools
+from model_tools import ai_step, tool_reply, tool_step
 
 MAX_AI_CALLS = 4  # a confused model must not loop and spend money
+
+
+class AgentState(TypedDict):
+    """Everything answer() returns is built up here, one step at a time."""
+    contents: list[types.Content]   # the conversation passed to Gemini
+    tool_calls: list[Any]           # the tools the last AI call asked for
+    reply: str
+    steps: list[dict]
+    ai_calls: int
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    tool_results: list[dict]
+
+
+def _build_graph(session: ClientSession, asker_id: str, tools: list[dict]):
+    async def model_node(state: AgentState) -> dict:
+        # Looked up on model_tools at call time, so the tests' fake model is used.
+        result = await model_tools.call_model(state["contents"], tools)
+        number = state["ai_calls"] + 1
+        usage = result["usage_metadata"]
+        return {
+            "contents": state["contents"] + [result["content"]],
+            "tool_calls": list(result["tool_calls"]),
+            "reply": result["text"] if not result["tool_calls"] else "",
+            "steps": state["steps"] + [ai_step(number, result)],
+            "ai_calls": number,
+            "input_tokens": state["input_tokens"] + usage["input_tokens"],
+            "output_tokens": state["output_tokens"] + usage["output_tokens"],
+            "total_tokens": state["total_tokens"] + usage["total_tokens"],
+        }
+
+    async def run_tools_node(state: AgentState) -> dict:
+        steps, tool_results, calls_and_results = list(state["steps"]), list(state["tool_results"]), []
+        for call in state["tool_calls"]:
+            start = time.time()
+            try:
+                result = await model_tools.call_tool(session, call.name, dict(call.args or {}), asker_id)
+                tool_results.append({"name": call.name, "data": result})
+            except Exception as error:  # the model is told, through tool_reply()
+                result = error
+            steps.append(tool_step(call.name, result, round(time.time() - start, 2)))
+            calls_and_results.append((call, result))
+        return {
+            "contents": state["contents"] + [tool_reply(calls_and_results)],
+            "tool_calls": [],
+            "steps": steps,
+            "tool_results": tool_results,
+        }
+
+    def after_model(state: AgentState) -> str:
+        # Only chooses where to go; it changes nothing.
+        if state["tool_calls"] and state["ai_calls"] < MAX_AI_CALLS:
+            return "tools"
+        return END
+
+    graph = StateGraph(AgentState)
+    graph.add_node("model", model_node)
+    graph.add_node("tools", run_tools_node)
+    graph.add_edge(START, "model")
+    graph.add_conditional_edges("model", after_model, {"tools": "tools", END: END})
+    graph.add_edge("tools", "model")
+    return graph.compile()
 
 
 async def answer(session: ClientSession, text: str, asker_id: str) -> dict:
@@ -27,4 +95,25 @@ async def answer(session: ClientSession, text: str, asker_id: str) -> dict:
     - ai_calls, input_tokens, output_tokens, total_tokens: summed over the AI calls;
     - tool_results: a list of {"name": tool name, "data": what the tool returned}.
     """
-    raise NotImplementedError("Module 3b: fill in answer()")
+    tools = await model_tools.list_tools(session)
+    graph = _build_graph(session, asker_id, tools)
+    final = await graph.ainvoke({
+        "contents": [types.Content(role="user", parts=[types.Part(text=text)])],
+        "tool_calls": [],
+        "reply": "",
+        "steps": [],
+        "ai_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "tool_results": [],
+    })
+    return {
+        "reply": final["reply"],
+        "steps": final["steps"],
+        "ai_calls": final["ai_calls"],
+        "input_tokens": final["input_tokens"],
+        "output_tokens": final["output_tokens"],
+        "total_tokens": final["total_tokens"],
+        "tool_results": final["tool_results"],
+    }
